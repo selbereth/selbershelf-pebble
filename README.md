@@ -12,7 +12,7 @@ pause it, skip ahead and back.
 | Hold Down | Volume down, the same way (the arrow shows a - while held) |
 
 The watch sends commands and shows what the phone says is playing. The phone side is
-`android/app/src/main/java/com/audiobookshelf/app/pebble/`. It uses [PebbleKit Android 2](https://github.com/pebble-dev/PebbleKitAndroid2):
+`android/app/src/main/java/com/audiobookshelf/app/pebble/` in the `audiobookshelf-app` repo (the Selbershelf phone app). It uses [PebbleKit Android 2](https://github.com/pebble-dev/PebbleKitAndroid2):
 the Pebble app (Core Devices or Rebble) binds to `PebbleListenerService` when the watchapp is opened, which starts the
 Audiobookshelf app's process if it is not running. The watchapp has no JavaScript part (`src/pkjs`): with one, the
 messages would go to it instead of to the Android app.
