@@ -4,6 +4,14 @@ The Pebble watchapp for Selbershelf, a fork of the Audiobookshelf mobile app. It
 skips, changes the volume and shows the chapter and progress. It controls the phone app, which lives in a separate repo:
 `audiobookshelf-app` (package `com.selbereth.audiobookshelf`). Never commit or push unless asked. Never run `ssh`.
 
+## Branches
+
+**Every feature and every bug fix is done on its own branch and merged into `main`. Never commit the work straight to `main`.** Before the
+first edit: `git switch main`, then `git switch -c <short-name>` (for example `fix-spinner` or `feature-volume`). Commit on that branch,
+check it (build, emulator), then `git switch main && git merge --no-ff <short-name>`. One branch per feature or fix, not one for a whole
+session. Only the merge commits go directly on `main`. A change that also touches the phone app needs a branch with the same name in
+`audiobookshelf-app`. Do not push or merge without the user having asked for it in this session.
+
 ## What must stay in sync with the phone app
 
 The phone side is `android/app/src/main/java/com/audiobookshelf/app/pebble/` in the app repo (`PebbleListenerService`,
