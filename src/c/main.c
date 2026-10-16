@@ -38,6 +38,7 @@
 static Window *s_window;
 static ActionBarLayer *s_action_bar;
 static TextLayer *s_status_layer;
+static TextLayer *s_clock_layer;
 static TextLayer *s_title_layer;
 static TextLayer *s_chapter_layer;
 static TextLayer *s_time_layer;
@@ -77,6 +78,9 @@ static uint32_t s_chapter_position;  // same units, into the current chapter
 static uint32_t s_chapter_duration;  // 0 when the phone does not know where the chapter ends
 static char s_chapter[MAX_CHAPTER];
 static char s_time[32];
+static char s_clock[8];
+static int s_status_full_w;
+#define CLOCK_WIDTH 36
 
 static char s_title[MAX_TITLE];
 static char s_status[48];
@@ -104,6 +108,31 @@ static void progress_update_proc(Layer *layer, GContext *ctx) {
 
 static void chapter_progress_update_proc(Layer *layer, GContext *ctx) {
   draw_bar(layer, ctx, s_chapter_position, s_chapter_duration);
+}
+
+// The time of day, small, to the right of the status
+static void update_clock(void) {
+  time_t now = time(NULL);
+  strftime(s_clock, sizeof(s_clock), clock_is_24h_style() ? "%H:%M" : "%l:%M", localtime(&now));
+  const char *shown = s_clock[0] == ' ' ? s_clock + 1 : s_clock;
+  text_layer_set_text(s_clock_layer, shown);
+}
+
+static void tick_handler(struct tm *tick_time, TimeUnits units_changed) {
+  update_clock();
+}
+
+// Shows s_status; a status too long to fit beside the clock takes the whole width and hides the clock
+static void show_status(void) {
+  GRect frame = layer_get_frame(text_layer_get_layer(s_status_layer));
+  int room = s_status_full_w - CLOCK_WIDTH;
+  GSize size = graphics_text_layout_get_content_size(s_status, fonts_get_system_font(FONT_KEY_GOTHIC_28_BOLD),
+                                                     GRect(0, 0, 200, 32), GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft);
+  bool fits = size.w <= room;
+  frame.size.w = fits ? room : s_status_full_w;
+  layer_set_frame(text_layer_get_layer(s_status_layer), frame);
+  layer_set_hidden(text_layer_get_layer(s_clock_layer), !fits);
+  text_layer_set_text(s_status_layer, s_status);
 }
 
 static void spinner_step(void *data) {
@@ -164,7 +193,7 @@ static void update_ui(int state) {
   }
 
   snprintf(s_status, sizeof(s_status), "%s", status);
-  text_layer_set_text(s_status_layer, s_status);
+  show_status();
   text_layer_set_text(s_title_layer, s_title);
   text_layer_set_text(s_chapter_layer, s_chapter);
   text_layer_set_text(s_time_layer, s_time);
@@ -185,7 +214,7 @@ static void show_no_answer(void *data) {
   action_bar_layer_set_icon(s_action_bar, BUTTON_ID_SELECT, s_icon_play);
   snprintf(s_status, sizeof(s_status), "No answer");
   snprintf(s_title, sizeof(s_title), "Is the Pebble app connected and Selbershelf installed?");
-  text_layer_set_text(s_status_layer, s_status);
+  show_status();
   text_layer_set_text(s_title_layer, s_title);
 }
 
@@ -293,7 +322,7 @@ static void select_click_handler(ClickRecognizerRef recognizer, void *context) {
   }
   // Starting the book can take a few seconds (the server answers first): show it at once
   snprintf(s_status, sizeof(s_status), "Starting...");
-  text_layer_set_text(s_status_layer, s_status);
+  show_status();
   spinner_start();
   s_state = STATE_LOADING;
   send_command_with_timeout(CMD_PLAY_PAUSE, START_ANSWER_MS);
@@ -387,7 +416,17 @@ static void window_load(Window *window) {
   const int bar_y = chapter_y - 14;
   const int time_y = bar_y - 28;
 
-  s_status_layer = text_layer_create(GRect(margin, 0, w, 32));
+  const int clock_w = CLOCK_WIDTH;
+  s_status_full_w = w;
+  s_clock_layer = text_layer_create(GRect(margin + w - clock_w, 8, clock_w, 18));
+  text_layer_set_font(s_clock_layer, fonts_get_system_font(FONT_KEY_GOTHIC_14));
+  text_layer_set_text_alignment(s_clock_layer, GTextAlignmentRight);
+  text_layer_set_background_color(s_clock_layer, GColorClear);
+  layer_add_child(root, text_layer_get_layer(s_clock_layer));
+  update_clock();
+
+  s_status_layer = text_layer_create(GRect(margin, 0, w - clock_w, 32));
+  text_layer_set_overflow_mode(s_status_layer, GTextOverflowModeTrailingEllipsis);
   text_layer_set_font(s_status_layer, fonts_get_system_font(FONT_KEY_GOTHIC_28_BOLD));
   text_layer_set_background_color(s_status_layer, GColorClear);
   layer_add_child(root, text_layer_get_layer(s_status_layer));
@@ -421,7 +460,7 @@ static void window_load(Window *window) {
   s_title[0] = '\0';
   s_chapter[0] = '\0';
   s_time[0] = '\0';
-  text_layer_set_text(s_status_layer, s_status);
+  show_status();
   text_layer_set_text(s_title_layer, s_title);
   text_layer_set_text(s_chapter_layer, s_chapter);
   text_layer_set_text(s_time_layer, s_time);
@@ -429,6 +468,7 @@ static void window_load(Window *window) {
 
 static void window_unload(Window *window) {
   text_layer_destroy(s_status_layer);
+  text_layer_destroy(s_clock_layer);
   text_layer_destroy(s_title_layer);
   text_layer_destroy(s_chapter_layer);
   text_layer_destroy(s_time_layer);
@@ -456,6 +496,7 @@ static void init(void) {
     .unload = window_unload,
   });
   window_stack_push(s_window, true);
+  tick_timer_service_subscribe(MINUTE_UNIT, tick_handler);
 
   app_message_register_inbox_received(inbox_received);
   app_message_register_inbox_dropped(inbox_dropped);
@@ -467,6 +508,7 @@ static void init(void) {
 }
 
 static void deinit(void) {
+  tick_timer_service_unsubscribe();
   volume_stop();
   if (s_answer_timer) {
     app_timer_cancel(s_answer_timer);
