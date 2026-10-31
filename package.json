@@ -26,7 +26,15 @@
       "Volume": 8,
       "Kind": 9,
       "ChapterPosition": 10,
-      "ChapterDuration": 11
+      "ChapterDuration": 11,
+      "Speed": 12,
+      "List": 13,
+      "ListLevel": 14,
+      "ListTotal": 15,
+      "ListStart": 16,
+      "ArgShelf": 17,
+      "ArgItem": 18,
+      "ArgFormat": 19
     },
     "companionApp": {
       "android": {

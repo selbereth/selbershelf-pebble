@@ -6,6 +6,7 @@
 //
 //   Up: skip back      Select: play / pause (starts the most recent book if nothing is loaded)      Down: skip ahead
 //   Hold Up: volume up      Hold Down: volume down (repeats while held, the arrow turns into + or -)
+//   Hold Select: the menu (Up and Down move, Select opens, Back leaves). Playback speed: Up and Down change it by 0.1.
 //   The screen also shows the chapter and the place in the book, and updates when the phone's player changes by itself.
 
 #include <pebble.h>
@@ -17,6 +18,19 @@
 #define CMD_SKIP_BACK 3
 #define CMD_VOLUME_UP 4
 #define CMD_VOLUME_DOWN 5
+#define CMD_SPEED_UP 6
+#define CMD_SPEED_DOWN 7
+#define CMD_BROWSE 8
+#define CMD_START_BOOK 9
+
+// Lists the phone sends (book choice)
+#define LEVEL_SHELVES 0
+#define LEVEL_BOOKS 1
+#define LEVEL_FORMATS 2
+#define FORMAT_ASK 255
+#define MAX_ROWS 30                // the phone sends at most this many rows of a list
+#define LABEL_LEN 36
+#define LIST_ANSWER_MS 20000       // the server can take a while to answer with the shelves
 
 // What the phone tells us
 #define STATE_NOTHING_TO_PLAY 0
@@ -32,6 +46,7 @@
 #define SPINNER_MS 90              // the spinner turns one step this often while a book is starting
 #define START_ANSWER_MS 15000     // the server can take a few seconds to answer when a book is started
 #define START_WAIT_MS 50000        // longest the spinner stays up after the phone says it is starting
+#define SPEED_REPEAT_MS 250        // holding Up or Down in the speed screen steps this often
 #define MAX_TITLE 64
 #define MAX_CHAPTER 72
 
@@ -59,6 +74,28 @@ static int s_state = STATE_PAUSED;
 static uint8_t s_volume_command;
 static int s_kind;                  // 0 an audiobook, 1 an EPUB read aloud
 static int s_volume = -1;           // the phone's volume step, -1 until the phone has told us
+static int s_speed;                 // the phone's playback speed in hundredths (120 = 1.2x), 0 when it cannot be changed
+static Window *s_menu_window;
+static MenuLayer *s_menu_layer;
+static Window *s_speed_window;
+static ActionBarLayer *s_speed_bar;
+static TextLayer *s_speed_value_layer;
+static TextLayer *s_speed_hint_layer;
+static char s_speed_text[16];
+typedef struct {
+  Window *window;
+  MenuLayer *menu;
+  int level;
+  int shelf;                       // for LEVEL_BOOKS: the shelf these books are on
+  int total;                       // rows in the whole list, 0 until the phone has answered
+  int loaded;                      // rows received so far
+  bool waiting;                    // a page was asked for and has not come yet
+  char labels[MAX_ROWS][LABEL_LEN];
+} ListWin;
+static ListWin *s_lists[3];        // the open list of each level
+static bool s_book_pending;        // a book was chosen and the phone has not answered yet
+static int s_pick_shelf;
+static int s_pick_item;
 static bool s_volume_pending;       // a volume press was sent and its answer has not come yet
 
 // Short tick when a button is pressed; a longer one when the volume really moved one step
@@ -207,8 +244,13 @@ static void update_ui(int state) {
   }
 }
 
+static void lists_close_all(void);
+static void list_received(DictionaryIterator *iter);
+static ListWin *list_open(int level, int shelf);
+
 static void show_no_answer(void *data) {
   s_answer_timer = NULL;
+  lists_close_all();
   buzz_failure();
   spinner_stop();
   action_bar_layer_set_icon(s_action_bar, BUTTON_ID_SELECT, s_icon_play);
@@ -240,11 +282,23 @@ static void send_command(uint8_t command) {
   send_command_with_timeout(command, ANSWER_TIMEOUT_MS);
 }
 
+static void speed_changed(void);
+static void menu_open(void);
+
 static void inbox_received(DictionaryIterator *iter, void *context) {
+  if (dict_find(iter, MESSAGE_KEY_ListLevel)) {
+    list_received(iter);
+    return;
+  }
   Tuple *state = dict_find(iter, MESSAGE_KEY_State);
   Tuple *title = dict_find(iter, MESSAGE_KEY_Title);
   if (!state) {
     return;
+  }
+  // The answer to a chosen book: the lists have done their job
+  if (s_book_pending) {
+    s_book_pending = false;
+    lists_close_all();
   }
   if (s_answer_timer) {
     app_timer_cancel(s_answer_timer);
@@ -284,6 +338,11 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
     snprintf(s_time, sizeof(s_time), "%s / %s", at, total);
   } else {
     s_time[0] = '\0';
+  }
+  Tuple *speed = dict_find(iter, MESSAGE_KEY_Speed);
+  if (speed) {
+    s_speed = speed->value->uint16;
+    speed_changed();
   }
   Tuple *volume = dict_find(iter, MESSAGE_KEY_Volume);
   if (volume) {
@@ -373,12 +432,350 @@ static void long_up_handler(ClickRecognizerRef recognizer, void *context) {
   volume_stop();
 }
 
+static void select_long_handler(ClickRecognizerRef recognizer, void *context) {
+  menu_open();
+}
+
 static void click_config_provider(void *context) {
   window_long_click_subscribe(BUTTON_ID_UP, LONG_PRESS_MS, up_long_down_handler, long_up_handler);
   window_long_click_subscribe(BUTTON_ID_DOWN, LONG_PRESS_MS, down_long_down_handler, long_up_handler);
+  window_long_click_subscribe(BUTTON_ID_SELECT, LONG_PRESS_MS, select_long_handler, NULL);
   window_single_click_subscribe(BUTTON_ID_UP, up_click_handler);
   window_single_click_subscribe(BUTTON_ID_SELECT, select_click_handler);
   window_single_click_subscribe(BUTTON_ID_DOWN, down_click_handler);
+}
+
+// Sends a command with numbers (the list to show, the book to start) and waits for the phone's answer
+static void send_with_args(uint8_t command, int level, int shelf, int item, int format, uint32_t timeout_ms) {
+  DictionaryIterator *iter;
+  if (app_message_outbox_begin(&iter) != APP_MSG_OK) {
+    return;
+  }
+  dict_write_uint8(iter, MESSAGE_KEY_Command, command);
+  dict_write_uint8(iter, MESSAGE_KEY_ListLevel, (uint8_t)level);
+  dict_write_uint8(iter, MESSAGE_KEY_ArgShelf, (uint8_t)shelf);
+  dict_write_uint8(iter, MESSAGE_KEY_ArgItem, (uint8_t)item);
+  dict_write_uint8(iter, MESSAGE_KEY_ArgFormat, (uint8_t)format);
+  dict_write_end(iter);
+  if (app_message_outbox_send() != APP_MSG_OK) {
+    return;
+  }
+  if (s_answer_timer) {
+    app_timer_cancel(s_answer_timer);
+  }
+  s_answer_timer = app_timer_register(timeout_ms, show_no_answer, NULL);
+}
+
+// --- Choosing a book: the shelves, then the books of a shelf, then (if there are two) audio or EPUB ---
+
+static void list_request(ListWin *list, int first_row) {
+  list->waiting = true;
+  APP_LOG(APP_LOG_LEVEL_INFO, "Asking for level %d shelf %d from row %d", list->level, list->shelf, first_row);
+  send_with_args(CMD_BROWSE, list->level, list->shelf, first_row, FORMAT_ASK, LIST_ANSWER_MS);
+}
+
+static uint16_t list_num_rows(MenuLayer *layer, uint16_t section, void *data) {
+  ListWin *list = data;
+  return list->total > 0 ? list->total : 1;
+}
+
+static void list_draw_row(GContext *ctx, const Layer *cell, MenuIndex *index, void *data) {
+  ListWin *list = data;
+  const char *text = "Loading...";
+  if (list->total == 0) {
+    // nothing yet
+  } else if (index->row < list->loaded) {
+    text = list->labels[index->row];
+  }
+  menu_cell_basic_draw(ctx, cell, text, NULL, NULL);
+}
+
+// Asks for the next page only when the selection gets near the end of what has arrived: a list is never loaded in full
+static void list_load_more(ListWin *list, int selected_row) {
+  if (list->level == LEVEL_FORMATS || list->waiting || list->loaded >= list->total || list->total == 0) {
+    return;
+  }
+  if (selected_row >= list->loaded - 2) {
+    list_request(list, list->loaded);
+  }
+}
+
+static void list_selection_changed(MenuLayer *layer, MenuIndex new_index, MenuIndex old_index, void *data) {
+  list_load_more(data, new_index.row);
+}
+
+static void list_select(MenuLayer *layer, MenuIndex *index, void *data) {
+  ListWin *list = data;
+  if (list->total == 0 || index->row >= list->loaded) {
+    return;
+  }
+  buzz_press();
+  if (list->level == LEVEL_SHELVES) {
+    list_open(LEVEL_BOOKS, index->row);
+  } else if (list->level == LEVEL_BOOKS) {
+    s_pick_shelf = list->shelf;
+    s_pick_item = index->row;
+    s_book_pending = true;
+    send_with_args(CMD_START_BOOK, 0, s_pick_shelf, s_pick_item, FORMAT_ASK, START_ANSWER_MS);
+  } else {
+    s_book_pending = true;
+    send_with_args(CMD_START_BOOK, 0, s_pick_shelf, s_pick_item, index->row, START_ANSWER_MS);
+  }
+}
+
+static void list_window_load(Window *window) {
+  ListWin *list = window_get_user_data(window);
+  Layer *root = window_get_root_layer(window);
+  list->menu = menu_layer_create(layer_get_bounds(root));
+  menu_layer_set_callbacks(list->menu, list, (MenuLayerCallbacks){
+    .get_num_rows = list_num_rows,
+    .draw_row = list_draw_row,
+    .select_click = list_select,
+    .selection_changed = list_selection_changed,
+  });
+  menu_layer_set_click_config_onto_window(list->menu, window);
+  layer_add_child(root, menu_layer_get_layer(list->menu));
+}
+
+static void list_window_unload(Window *window) {
+  ListWin *list = window_get_user_data(window);
+  menu_layer_destroy(list->menu);
+  s_lists[list->level] = NULL;
+  if (list->waiting && s_answer_timer) {
+    // Left the list while a page was on its way: nobody is waiting for the answer any more
+    app_timer_cancel(s_answer_timer);
+    s_answer_timer = NULL;
+  }
+  if (list->level == LEVEL_FORMATS) {
+    s_book_pending = false;
+  }
+  window_destroy(list->window);
+  free(list);
+}
+
+// Opens a list of that level and asks the phone for its first page; the rest is asked for as the pages arrive
+static ListWin *list_open(int level, int shelf) {
+  if (s_lists[level]) {
+    return s_lists[level];
+  }
+  ListWin *list = calloc(1, sizeof(ListWin));
+  if (!list) {
+    return NULL;
+  }
+  list->level = level;
+  list->shelf = shelf;
+  list->window = window_create();
+  window_set_user_data(list->window, list);
+  window_set_window_handlers(list->window, (WindowHandlers){.load = list_window_load, .unload = list_window_unload});
+  s_lists[level] = list;
+  window_stack_push(list->window, true);
+  if (level != LEVEL_FORMATS) {
+    list_request(list, 0);
+  }
+  return list;
+}
+
+// A page of a list from the phone
+static void list_received(DictionaryIterator *iter) {
+  if (s_answer_timer) {
+    app_timer_cancel(s_answer_timer);
+    s_answer_timer = NULL;
+  }
+  Tuple *level_t = dict_find(iter, MESSAGE_KEY_ListLevel);
+  Tuple *total_t = dict_find(iter, MESSAGE_KEY_ListTotal);
+  Tuple *start_t = dict_find(iter, MESSAGE_KEY_ListStart);
+  Tuple *text_t = dict_find(iter, MESSAGE_KEY_List);
+  if (!level_t || !total_t || !start_t) {
+    return;
+  }
+  int level = level_t->value->uint8;
+  if (level < 0 || level > LEVEL_FORMATS) {
+    return;
+  }
+  ListWin *list = s_lists[level];
+  if (!list && level == LEVEL_FORMATS && s_book_pending) {
+    list = list_open(level, s_pick_shelf);   // the answer to a chosen book that has two formats
+  }
+  if (!list) {
+    return;   // a late page for a list that was left with Back: it must not bring the list back
+  }
+  if (level == LEVEL_FORMATS) {
+    s_book_pending = false;
+  }
+  list->waiting = false;
+  int total = total_t->value->uint8;
+  int row = start_t->value->uint8;
+  list->total = total > MAX_ROWS ? MAX_ROWS : total;
+  if (text_t) {
+    const char *p = text_t->value->cstring;
+    while (*p && row < list->total) {
+      int n = 0;
+      while (p[n] && p[n] != '\n') {
+        n++;
+      }
+      int copy = n < LABEL_LEN - 1 ? n : LABEL_LEN - 1;
+      memcpy(list->labels[row], p, copy);
+      list->labels[row][copy] = '\0';
+      row++;
+      p += n;
+      if (*p == '\n') {
+        p++;
+      }
+    }
+  }
+  if (row > list->loaded) {
+    list->loaded = row;
+  }
+  menu_layer_reload_data(list->menu);
+  list_load_more(list, menu_layer_get_selected_index(list->menu).row);
+}
+
+static void lists_close_all(void) {
+  s_book_pending = false;
+  for (int level = LEVEL_FORMATS; level >= LEVEL_SHELVES; level--) {
+    if (s_lists[level]) {
+      window_stack_remove(s_lists[level]->window, false);
+    }
+  }
+  if (s_menu_window) {
+    window_stack_remove(s_menu_window, false);
+  }
+}
+
+// "1.2x"; the phone sends hundredths
+static const char *speed_string(void) {
+  if (s_speed == 0) {
+    return "Not available";
+  }
+  snprintf(s_speed_text, sizeof(s_speed_text), "%d.%dx", s_speed / 100, (s_speed / 10) % 10);
+  return s_speed_text;
+}
+
+// The speed screen: Up and Down change the speed by 0.1 (repeating while held), Select or Back leave
+static void speed_up_handler(ClickRecognizerRef recognizer, void *context) {
+  if (s_speed > 0) {
+    buzz_press();
+    send_command(CMD_SPEED_UP);
+  }
+}
+
+static void speed_down_handler(ClickRecognizerRef recognizer, void *context) {
+  if (s_speed > 0) {
+    buzz_press();
+    send_command(CMD_SPEED_DOWN);
+  }
+}
+
+static void speed_leave_handler(ClickRecognizerRef recognizer, void *context) {
+  window_stack_pop(true);
+}
+
+static void speed_click_config_provider(void *context) {
+  window_single_repeating_click_subscribe(BUTTON_ID_UP, SPEED_REPEAT_MS, speed_up_handler);
+  window_single_repeating_click_subscribe(BUTTON_ID_DOWN, SPEED_REPEAT_MS, speed_down_handler);
+  window_single_click_subscribe(BUTTON_ID_SELECT, speed_leave_handler);
+}
+
+static void speed_window_load(Window *window) {
+  Layer *root = window_get_root_layer(window);
+  GRect bounds = layer_get_bounds(root);
+  // The + and - stay on the Up and Down buttons all the time, like the volume arrows on the main screen
+  s_speed_bar = action_bar_layer_create();
+  action_bar_layer_add_to_window(s_speed_bar, window);
+  action_bar_layer_set_click_config_provider(s_speed_bar, speed_click_config_provider);
+  action_bar_layer_set_icon(s_speed_bar, BUTTON_ID_UP, s_icon_plus);
+  action_bar_layer_set_icon(s_speed_bar, BUTTON_ID_DOWN, s_icon_minus);
+  bounds.size.w -= ACTION_BAR_WIDTH;
+  s_speed_value_layer = text_layer_create(GRect(0, bounds.size.h / 2 - 34, bounds.size.w, 50));
+  text_layer_set_font(s_speed_value_layer, fonts_get_system_font(FONT_KEY_BITHAM_42_BOLD));
+  text_layer_set_text_alignment(s_speed_value_layer, GTextAlignmentCenter);
+  text_layer_set_background_color(s_speed_value_layer, GColorClear);
+  layer_add_child(root, text_layer_get_layer(s_speed_value_layer));
+  s_speed_hint_layer = text_layer_create(GRect(0, 4, bounds.size.w, 22));
+  text_layer_set_font(s_speed_hint_layer, fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD));
+  text_layer_set_text_alignment(s_speed_hint_layer, GTextAlignmentCenter);
+  text_layer_set_text(s_speed_hint_layer, "Playback speed");
+  text_layer_set_background_color(s_speed_hint_layer, GColorClear);
+  layer_add_child(root, text_layer_get_layer(s_speed_hint_layer));
+  text_layer_set_text(s_speed_value_layer, speed_string());
+}
+
+static void speed_window_unload(Window *window) {
+  text_layer_destroy(s_speed_value_layer);
+  text_layer_destroy(s_speed_hint_layer);
+  action_bar_layer_destroy(s_speed_bar);
+  s_speed_bar = NULL;
+  s_speed_value_layer = NULL;
+  s_speed_hint_layer = NULL;
+  window_destroy(s_speed_window);
+  s_speed_window = NULL;
+}
+
+static void speed_open(void) {
+  s_speed_window = window_create();
+  window_set_background_color(s_speed_window, GColorWhite);
+  window_set_window_handlers(s_speed_window, (WindowHandlers){.load = speed_window_load, .unload = speed_window_unload});
+  window_stack_push(s_speed_window, true);
+}
+
+// A new speed from the phone: refresh whichever of the menu and the speed screen is open
+static void speed_changed(void) {
+  if (s_speed_value_layer) {
+    text_layer_set_text(s_speed_value_layer, speed_string());
+  }
+  if (s_menu_layer) {
+    menu_layer_reload_data(s_menu_layer);
+  }
+}
+
+// The menu: Books, Playback speed. Up and Down move, Select opens, Back leaves.
+static uint16_t menu_num_rows(MenuLayer *layer, uint16_t section, void *data) {
+  return 2;
+}
+
+static void menu_draw_row(GContext *ctx, const Layer *cell, MenuIndex *index, void *data) {
+  if (index->row == 0) {
+    menu_cell_basic_draw(ctx, cell, "Books", NULL, NULL);
+  } else {
+    menu_cell_basic_draw(ctx, cell, "Playback speed", speed_string(), NULL);
+  }
+}
+
+static void menu_select(MenuLayer *layer, MenuIndex *index, void *data) {
+  if (index->row == 0) {
+    list_open(LEVEL_SHELVES, 0);
+  } else {
+    speed_open();
+  }
+}
+
+static void menu_window_load(Window *window) {
+  Layer *root = window_get_root_layer(window);
+  s_menu_layer = menu_layer_create(layer_get_bounds(root));
+  menu_layer_set_callbacks(s_menu_layer, NULL, (MenuLayerCallbacks){
+    .get_num_rows = menu_num_rows,
+    .draw_row = menu_draw_row,
+    .select_click = menu_select,
+  });
+  menu_layer_set_click_config_onto_window(s_menu_layer, window);
+  layer_add_child(root, menu_layer_get_layer(s_menu_layer));
+}
+
+static void menu_window_unload(Window *window) {
+  menu_layer_destroy(s_menu_layer);
+  s_menu_layer = NULL;
+  window_destroy(s_menu_window);
+  s_menu_window = NULL;
+}
+
+static void menu_open(void) {
+  if (s_menu_window) {
+    return;
+  }
+  buzz_press();
+  s_menu_window = window_create();
+  window_set_window_handlers(s_menu_window, (WindowHandlers){.load = menu_window_load, .unload = menu_window_unload});
+  window_stack_push(s_menu_window, true);
 }
 
 static void window_load(Window *window) {
@@ -501,7 +898,7 @@ static void init(void) {
   app_message_register_inbox_received(inbox_received);
   app_message_register_inbox_dropped(inbox_dropped);
   app_message_register_outbox_failed(outbox_failed);
-  app_message_open(256, 32);
+  app_message_open(512, 64);   // the outbox must hold a command with its numbers (a start has five: 40 bytes)
 
   // Ask the phone what is playing
   send_command(CMD_HELLO);
