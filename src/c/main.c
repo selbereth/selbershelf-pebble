@@ -40,6 +40,8 @@
 #define STATE_ERROR 4
 
 #define ANSWER_TIMEOUT_MS 4000
+#define PLAYING_POLL_MS 5000       // while Playing, the watch asks the phone for its status this often
+#define POLL_RETRY_MS 1000         // after one missed status answer, ask again this soon
 #define LONG_PRESS_MS 500          // a button held this long changes the volume instead of skipping
 #define VOLUME_REPEAT_MS 400       // while it stays held, one more step this often
 #define SPINNER_FRAMES 8
@@ -66,6 +68,8 @@ static GBitmap *s_icon_forward;
 static GBitmap *s_icon_plus;
 static GBitmap *s_icon_minus;
 static AppTimer *s_answer_timer;
+static AppTimer *s_poll_timer;     // while Playing: asks the phone for its status (see playing_poll)
+static int s_poll_misses;
 static AppTimer *s_volume_timer;
 static AppTimer *s_spinner_timer;
 static GBitmap *s_spinner[SPINNER_FRAMES];
@@ -282,6 +286,46 @@ static void send_command(uint8_t command) {
   send_command_with_timeout(command, ANSWER_TIMEOUT_MS);
 }
 
+// Liveness while Playing: the phone only sends a status when something changes (a 20 s progress step, a new chapter), so a
+// silent phone and a steady book look the same. While Playing the watch therefore asks for the status (CMD_HELLO) every
+// PLAYING_POLL_MS and expects the answer. Two misses in a row show "No answer" (the phone drops a HELLO that comes within
+// 2 s of its last status, so one miss is not proof). Any reply re-arms the poll; the chain stops once it shows "No answer".
+static void poll_rearm(void);
+static void playing_poll(void *data);
+
+static void poll_missed(void *data) {
+  s_answer_timer = NULL;
+  if (s_state != STATE_PLAYING) return;
+  if (++s_poll_misses >= 2) {
+    show_no_answer(NULL);
+    return;
+  }
+  s_poll_timer = app_timer_register(POLL_RETRY_MS, playing_poll, NULL);
+}
+
+static void playing_poll(void *data) {
+  s_poll_timer = NULL;
+  if (s_state != STATE_PLAYING) return;
+  if (s_answer_timer) {
+    // A command is waiting for its answer: that answer counts as the status too
+    s_poll_timer = app_timer_register(PLAYING_POLL_MS, playing_poll, NULL);
+    return;
+  }
+  DictionaryIterator *iter;
+  if (app_message_outbox_begin(&iter) != APP_MSG_OK) return;
+  dict_write_uint8(iter, MESSAGE_KEY_Command, CMD_HELLO);
+  dict_write_end(iter);
+  if (app_message_outbox_send() != APP_MSG_OK) return;
+  s_answer_timer = app_timer_register(ANSWER_TIMEOUT_MS, poll_missed, NULL);
+}
+
+static void poll_rearm(void) {
+  s_poll_misses = 0;
+  if (s_poll_timer) app_timer_cancel(s_poll_timer);
+  s_poll_timer = NULL;
+  if (s_state == STATE_PLAYING) s_poll_timer = app_timer_register(PLAYING_POLL_MS, playing_poll, NULL);
+}
+
 static void speed_changed(void);
 static void menu_open(void);
 
@@ -318,7 +362,8 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
   Tuple *chapter_duration = dict_find(iter, MESSAGE_KEY_ChapterDuration);
   if (chapter_position) s_chapter_position = chapter_position->value->uint32;
   if (chapter_duration) s_chapter_duration = chapter_duration->value->uint32;
-  if (chapter && chapter->value->cstring[0]) {
+  // The length counts the terminating zero: indexing cstring[0] reads a zero-length array (bounds warning)
+  if (chapter && chapter->length > 1) {
     // The chapter's name; its number only when it has none
     snprintf(s_chapter, sizeof(s_chapter), "%s", chapter->value->cstring);
   } else if (number && count && number->value->uint16 > 0) {
@@ -354,6 +399,7 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
     s_volume_pending = false;
   }
   update_ui(state->value->uint8);
+  poll_rearm();
   if (state->value->uint8 == STATE_LOADING) {
     // The phone says it is starting: wait for it to say playing, but not forever
     s_answer_timer = app_timer_register(START_WAIT_MS, show_no_answer, NULL);
