@@ -6,11 +6,8 @@ skips, changes the volume and shows the chapter and progress. It controls the ph
 
 ## Branches
 
-**Every feature and every bug fix is done on its own branch and merged into `main`. Never commit the work straight to `main`.** Before the
-first edit: `git switch main`, then `git switch -c <short-name>` (for example `fix-spinner` or `feature-volume`). Commit on that branch,
-check it (build, emulator), then `git switch main && git merge --no-ff <short-name>`. One branch per feature or fix, not one for a whole
-session. Only the merge commits go directly on `main`. A change that also touches the phone app needs a branch with the same name in
-`audiobookshelf-app`. Do not push or merge without the user having asked for it in this session.
+Work goes straight into `main`; no feature branch is required. A change that also touches the phone app is committed in both repos together.
+Do not push or merge without the user having asked for it in this session.
 
 ## What must stay in sync with the phone app
 
