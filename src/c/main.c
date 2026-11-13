@@ -270,22 +270,51 @@ static void show_no_answer(void *data) {
   text_layer_set_text(s_title_layer, s_title);
 }
 
-// Sends a command and waits a few seconds for the phone to answer with what is playing
-static void send_command_with_timeout(uint8_t command, uint32_t timeout_ms) {
-  APP_LOG(APP_LOG_LEVEL_INFO, "Sending command %d", (int)command);
+// One send of a command, and its answer timer. APP_MSG_BUSY when the outbox still holds the watch's hello (sent at launch).
+static AppMessageResult send_command_now(uint8_t command, uint32_t timeout_ms) {
   DictionaryIterator *iter;
-  if (app_message_outbox_begin(&iter) != APP_MSG_OK) {
-    return;
+  AppMessageResult result = app_message_outbox_begin(&iter);
+  if (result != APP_MSG_OK) {
+    return result;
   }
   dict_write_uint8(iter, MESSAGE_KEY_Command, command);
   dict_write_end(iter);
-  if (app_message_outbox_send() != APP_MSG_OK) {
-    return;
+  result = app_message_outbox_send();
+  if (result != APP_MSG_OK) {
+    return result;
   }
   if (s_answer_timer) {
     app_timer_cancel(s_answer_timer);
   }
   s_answer_timer = app_timer_register(timeout_ms, show_no_answer, NULL);
+  return APP_MSG_OK;
+}
+
+// A press right after the watchapp opens can find the outbox busy with the hello: it is sent once more shortly, instead of
+// being dropped (the watch then showed "Starting..." until the hello answer). One retry at a time: presses meanwhile are ignored.
+#define COMMAND_RETRY_MS 150
+static struct {
+  uint8_t command;
+  uint32_t timeout_ms;
+} s_command_retry;
+static AppTimer *s_command_retry_timer;
+
+static void command_retry(void *data) {
+  s_command_retry_timer = NULL;
+  if (send_command_now(s_command_retry.command, s_command_retry.timeout_ms) != APP_MSG_OK) {
+    show_no_answer(NULL);
+  }
+}
+
+// Sends a command and waits a few seconds for the phone to answer with what is playing
+static void send_command_with_timeout(uint8_t command, uint32_t timeout_ms) {
+  APP_LOG(APP_LOG_LEVEL_INFO, "Sending command %d", (int)command);
+  if (send_command_now(command, timeout_ms) == APP_MSG_BUSY && !s_command_retry_timer) {
+    APP_LOG(APP_LOG_LEVEL_INFO, "Outbox busy: sending command %d again shortly", (int)command);
+    s_command_retry.command = command;
+    s_command_retry.timeout_ms = timeout_ms;
+    s_command_retry_timer = app_timer_register(COMMAND_RETRY_MS, command_retry, NULL);
+  }
 }
 
 static void send_command(uint8_t command) {
@@ -431,9 +460,11 @@ static void select_click_handler(ClickRecognizerRef recognizer, void *context) {
     send_command(CMD_PLAY_PAUSE);
     return;
   }
-  // Starting the book can take a few seconds (the server answers first): show it at once
+  // Starting the book can take a few seconds (the server answers first): show it at once, without an old "No answer" hint
   snprintf(s_status, sizeof(s_status), "Starting...");
   show_status();
+  s_title[0] = '\0';
+  text_layer_set_text(s_title_layer, s_title);
   spinner_start();
   s_state = STATE_LOADING;
   send_command_with_timeout(CMD_PLAY_PAUSE, START_ANSWER_MS);
@@ -1012,6 +1043,9 @@ static void deinit(void) {
   volume_stop();
   if (s_answer_timer) {
     app_timer_cancel(s_answer_timer);
+  }
+  if (s_command_retry_timer) {
+    app_timer_cancel(s_command_retry_timer);
   }
   window_destroy(s_window);
 }
