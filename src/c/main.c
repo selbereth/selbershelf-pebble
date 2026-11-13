@@ -52,6 +52,11 @@
 #define MAX_TITLE 64
 #define MAX_CHAPTER 72
 
+// "v1.0.0 #42" (debug) or "v1.0.0" (release): set by wscript from package.json and .build-counter
+#ifndef SELBERSHELF_VERSION_LABEL
+#define SELBERSHELF_VERSION_LABEL "dev"
+#endif
+
 static Window *s_window;
 static ActionBarLayer *s_action_bar;
 static TextLayer *s_status_layer;
@@ -862,23 +867,26 @@ static void speed_changed(void) {
   }
 }
 
-// The menu: Books, Playback speed. Up and Down move, Select opens, Back leaves.
+// The menu: Books, Playback speed, then the version (last row, selecting it does nothing).
+// Up and Down move, Select opens, Back leaves.
 static uint16_t menu_num_rows(MenuLayer *layer, uint16_t section, void *data) {
-  return 2;
+  return 3;
 }
 
 static void menu_draw_row(GContext *ctx, const Layer *cell, MenuIndex *index, void *data) {
   if (index->row == 0) {
     menu_cell_basic_draw(ctx, cell, "Books", NULL, NULL);
-  } else {
+  } else if (index->row == 1) {
     menu_cell_basic_draw(ctx, cell, "Playback speed", speed_string(), NULL);
+  } else {
+    menu_cell_basic_draw(ctx, cell, SELBERSHELF_VERSION_LABEL, NULL, NULL);
   }
 }
 
 static void menu_select(MenuLayer *layer, MenuIndex *index, void *data) {
   if (index->row == 0) {
     list_open(LEVEL_SHELVES, 0);
-  } else {
+  } else if (index->row == 1) {
     speed_open();
   }
 }

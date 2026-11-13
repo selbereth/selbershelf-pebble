@@ -38,6 +38,10 @@ pebble build                                  # builds build/pebble.pbw for emer
 pebble install --phone <phone-ip>             # install on the watch through the Pebble app's developer connection
 ```
 
+The menu's last row shows the version from `package.json` and a build counter, `v1.0.0 #42`, so you can see on the watch which build is
+installed. A plain `pebble build` is a debug build: it adds 1 to the counter in the git-ignored `.build-counter` file, once per build
+for all platforms. A release build is `SELBERSHELF_RELEASE=1 pebble build`: it leaves the counter alone and shows only `v1.0.0`.
+
 Try the watchapp in the emulator (needs `qemu-pebble`, see the repository's `AGENTS.md`): `pebble install --emulator emery`, then act as the phone with
 `pebble send-app-message --emulator emery --uint 1=2 --string 2="A title"` (State 0 nothing, 1 paused, 2 playing, 3 starting, 4 error).
 
