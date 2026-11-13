@@ -16,15 +16,15 @@ COUNTER_FILE = '.build-counter'   # git-ignored, one number: the debug build cou
 def build_label(ctx):
     """
     The text of the menu's last row, from package.json and the build counter.
-    A debug build (the default) bumps the counter and gives "v1.0.0 #42". A release build
-    (SELBERSHELF_RELEASE=1) leaves the counter alone and gives "v1.0.0".
+    A debug build (the default) bumps the counter and gives "1.0.0.42" (version, then the counter).
+    A release build (SELBERSHELF_RELEASE=1) leaves the counter alone and gives "1.0.0".
     Called once per `pebble build`, so every target platform gets the same number.
     """
     root = ctx.path.abspath()
     with open(os.path.join(root, 'package.json')) as f:
         version = json.load(f)['version']
     if os.environ.get('SELBERSHELF_RELEASE') == '1':
-        return 'v{}'.format(version)
+        return version
     counter_path = os.path.join(root, COUNTER_FILE)
     try:
         with open(counter_path) as f:
@@ -34,7 +34,7 @@ def build_label(ctx):
     count += 1
     with open(counter_path, 'w') as f:
         f.write('{}\n'.format(count))
-    return 'v{} #{}'.format(version, count)
+    return '{}.{}'.format(version, count)
 
 
 def options(ctx):

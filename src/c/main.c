@@ -52,7 +52,7 @@
 #define MAX_TITLE 64
 #define MAX_CHAPTER 72
 
-// "v1.0.0 #42" (debug) or "v1.0.0" (release): set by wscript from package.json and .build-counter
+// "1.0.0.42" (debug) or "1.0.0" (release): set by wscript from package.json and .build-counter
 #ifndef SELBERSHELF_VERSION_LABEL
 #define SELBERSHELF_VERSION_LABEL "dev"
 #endif
