@@ -87,14 +87,20 @@ static TextLayer *s_speed_value_layer;
 static TextLayer *s_speed_hint_layer;
 static char s_speed_text[16];
 typedef struct {
+  int total;                       // rows in the whole list, 0 until the phone has answered
+  int loaded;                      // rows received so far
+  char labels[MAX_ROWS][LABEL_LEN];
+} ListRows;
+// The shelves stay in memory between opens of Books: the last answer is shown at once, and a new one replaces it (about 1 KB)
+static ListRows s_shelf_rows;
+
+typedef struct {
   Window *window;
   MenuLayer *menu;
   int level;
   int shelf;                       // for LEVEL_BOOKS: the shelf these books are on
-  int total;                       // rows in the whole list, 0 until the phone has answered
-  int loaded;                      // rows received so far
   bool waiting;                    // a page was asked for and has not come yet
-  char labels[MAX_ROWS][LABEL_LEN];
+  ListRows *rows;                  // the shelves use s_shelf_rows; the other lists have their own, freed when they close
 } ListWin;
 static ListWin *s_lists[3];        // the open list of each level
 static bool s_book_pending;        // a book was chosen and the phone has not answered yet
@@ -492,10 +498,10 @@ static void click_config_provider(void *context) {
 }
 
 // Sends a command with numbers (the list to show, the book to start) and waits for the phone's answer
-static void send_with_args(uint8_t command, int level, int shelf, int item, int format, uint32_t timeout_ms) {
+static bool send_with_args(uint8_t command, int level, int shelf, int item, int format, uint32_t timeout_ms) {
   DictionaryIterator *iter;
   if (app_message_outbox_begin(&iter) != APP_MSG_OK) {
-    return;
+    return false;
   }
   dict_write_uint8(iter, MESSAGE_KEY_Command, command);
   dict_write_uint8(iter, MESSAGE_KEY_ListLevel, (uint8_t)level);
@@ -504,45 +510,78 @@ static void send_with_args(uint8_t command, int level, int shelf, int item, int 
   dict_write_uint8(iter, MESSAGE_KEY_ArgFormat, (uint8_t)format);
   dict_write_end(iter);
   if (app_message_outbox_send() != APP_MSG_OK) {
-    return;
+    return false;
   }
   if (s_answer_timer) {
     app_timer_cancel(s_answer_timer);
   }
   s_answer_timer = app_timer_register(timeout_ms, show_no_answer, NULL);
+  return true;
 }
 
 // --- Choosing a book: the shelves, then the books of a shelf, then (if there are two) audio or EPUB ---
 
+#define BROWSE_RETRY_MS 150        // the outbox was busy: the request is sent once more after this
+static struct {
+  int level;
+  int shelf;
+  int first_row;
+} s_retry;
+static AppTimer *s_retry_timer;
+
+static void browse_send(int level, int shelf, int first_row, bool retry);
+
+static void browse_retry(void *data) {
+  s_retry_timer = NULL;
+  if (s_lists[s_retry.level]) {   // still open: a list that was left is not asked again
+    browse_send(s_retry.level, s_retry.shelf, s_retry.first_row, true);
+  }
+}
+
+// A list request. When the outbox stays busy the request is dropped after one retry: the list then answers No answer on its timeout
+static void browse_send(int level, int shelf, int first_row, bool retry) {
+  if (send_with_args(CMD_BROWSE, level, shelf, first_row, FORMAT_ASK, LIST_ANSWER_MS)) {
+    return;
+  }
+  if (!retry) {
+    s_retry.level = level;
+    s_retry.shelf = shelf;
+    s_retry.first_row = first_row;
+    s_retry_timer = app_timer_register(BROWSE_RETRY_MS, browse_retry, NULL);
+  } else if (!s_answer_timer) {
+    s_answer_timer = app_timer_register(LIST_ANSWER_MS, show_no_answer, NULL);
+  }
+}
+
 static void list_request(ListWin *list, int first_row) {
   list->waiting = true;
   APP_LOG(APP_LOG_LEVEL_INFO, "Asking for level %d shelf %d from row %d", list->level, list->shelf, first_row);
-  send_with_args(CMD_BROWSE, list->level, list->shelf, first_row, FORMAT_ASK, LIST_ANSWER_MS);
+  browse_send(list->level, list->shelf, first_row, false);
 }
 
 static uint16_t list_num_rows(MenuLayer *layer, uint16_t section, void *data) {
   ListWin *list = data;
-  return list->total > 0 ? list->total : 1;
+  return list->rows->total > 0 ? list->rows->total : 1;
 }
 
 static void list_draw_row(GContext *ctx, const Layer *cell, MenuIndex *index, void *data) {
   ListWin *list = data;
   const char *text = "Loading...";
-  if (list->total == 0) {
+  if (list->rows->total == 0) {
     // nothing yet
-  } else if (index->row < list->loaded) {
-    text = list->labels[index->row];
+  } else if (index->row < list->rows->loaded) {
+    text = list->rows->labels[index->row];
   }
   menu_cell_basic_draw(ctx, cell, text, NULL, NULL);
 }
 
 // Asks for the next page only when the selection gets near the end of what has arrived: a list is never loaded in full
 static void list_load_more(ListWin *list, int selected_row) {
-  if (list->level == LEVEL_FORMATS || list->waiting || list->loaded >= list->total || list->total == 0) {
+  if (list->level == LEVEL_FORMATS || list->waiting || list->rows->loaded >= list->rows->total || list->rows->total == 0) {
     return;
   }
-  if (selected_row >= list->loaded - 2) {
-    list_request(list, list->loaded);
+  if (selected_row >= list->rows->loaded - 2) {
+    list_request(list, list->rows->loaded);
   }
 }
 
@@ -552,7 +591,7 @@ static void list_selection_changed(MenuLayer *layer, MenuIndex new_index, MenuIn
 
 static void list_select(MenuLayer *layer, MenuIndex *index, void *data) {
   ListWin *list = data;
-  if (list->total == 0 || index->row >= list->loaded) {
+  if (list->rows->total == 0 || index->row >= list->rows->loaded) {
     return;
   }
   buzz_press();
@@ -595,6 +634,9 @@ static void list_window_unload(Window *window) {
   if (list->level == LEVEL_FORMATS) {
     s_book_pending = false;
   }
+  if (list->level != LEVEL_SHELVES) {
+    free(list->rows);
+  }
   window_destroy(list->window);
   free(list);
 }
@@ -608,6 +650,11 @@ static ListWin *list_open(int level, int shelf) {
   if (!list) {
     return NULL;
   }
+  list->rows = level == LEVEL_SHELVES ? &s_shelf_rows : calloc(1, sizeof(ListRows));
+  if (!list->rows) {
+    free(list);
+    return NULL;
+  }
   list->level = level;
   list->shelf = shelf;
   list->window = window_create();
@@ -616,7 +663,7 @@ static ListWin *list_open(int level, int shelf) {
   s_lists[level] = list;
   window_stack_push(list->window, true);
   if (level != LEVEL_FORMATS) {
-    list_request(list, 0);
+    list_request(list, 0);   // the rows already there (the shelves of the last open) are shown until the answer comes
   }
   return list;
 }
@@ -642,26 +689,34 @@ static void list_received(DictionaryIterator *iter) {
   if (!list && level == LEVEL_FORMATS && s_book_pending) {
     list = list_open(level, s_pick_shelf);   // the answer to a chosen book that has two formats
   }
-  if (!list) {
-    return;   // a late page for a list that was left with Back: it must not bring the list back
+  // A page of the shelves is kept even when Books was left: the next open shows it at once. Other pages of a list that was left
+  // are dropped (a late page must not bring the list back).
+  ListRows *rows = list ? list->rows : (level == LEVEL_SHELVES ? &s_shelf_rows : NULL);
+  if (!rows) {
+    return;
   }
   if (level == LEVEL_FORMATS) {
     s_book_pending = false;
   }
-  list->waiting = false;
+  if (list) {
+    list->waiting = false;
+  }
   int total = total_t->value->uint8;
   int row = start_t->value->uint8;
-  list->total = total > MAX_ROWS ? MAX_ROWS : total;
+  rows->total = total > MAX_ROWS ? MAX_ROWS : total;
+  if (row == 0) {
+    rows->loaded = 0;   // a first page replaces what was there
+  }
   if (text_t) {
     const char *p = text_t->value->cstring;
-    while (*p && row < list->total) {
+    while (*p && row < rows->total) {
       int n = 0;
       while (p[n] && p[n] != '\n') {
         n++;
       }
       int copy = n < LABEL_LEN - 1 ? n : LABEL_LEN - 1;
-      memcpy(list->labels[row], p, copy);
-      list->labels[row][copy] = '\0';
+      memcpy(rows->labels[row], p, copy);
+      rows->labels[row][copy] = '\0';
       row++;
       p += n;
       if (*p == '\n') {
@@ -669,11 +724,13 @@ static void list_received(DictionaryIterator *iter) {
       }
     }
   }
-  if (row > list->loaded) {
-    list->loaded = row;
+  if (row > rows->loaded) {
+    rows->loaded = row;
   }
-  menu_layer_reload_data(list->menu);
-  list_load_more(list, menu_layer_get_selected_index(list->menu).row);
+  if (list) {
+    menu_layer_reload_data(list->menu);
+    list_load_more(list, menu_layer_get_selected_index(list->menu).row);
+  }
 }
 
 static void lists_close_all(void) {
