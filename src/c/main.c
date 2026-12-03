@@ -6,7 +6,8 @@
 //
 //   Up: skip back      Select: play / pause (starts the most recent book if nothing is loaded)      Down: skip ahead
 //   Hold Up: volume up      Hold Down: volume down (repeats while held, the arrow turns into + or -)
-//   Hold Select: the menu (Up and Down move, Select opens, Back leaves). Playback speed: Up and Down change it by 0.1.
+//   Hold Select: the menu (Books, Playback speed, Volume boost, Chapter: Next and Previous; Up and Down move, Select opens, Back leaves).
+//   Playback speed: Up and Down change it by 0.1.
 //   The screen also shows the chapter and the place in the book, and updates when the phone's player changes by itself.
 
 #include <pebble.h>
@@ -22,6 +23,10 @@
 #define CMD_SPEED_DOWN 7
 #define CMD_BROWSE 8
 #define CMD_START_BOOK 9
+#define CMD_CHAPTER_NEXT 10
+#define CMD_CHAPTER_PREV 11
+#define CMD_BOOST_UP 12
+#define CMD_BOOST_DOWN 13
 
 // Lists the phone sends (book choice)
 #define LEVEL_SHELVES 0
@@ -86,6 +91,12 @@ static int s_volume = -1;           // the phone's volume step, -1 until the pho
 static int s_speed;                 // the phone's playback speed in hundredths (120 = 1.2x), 0 when it cannot be changed
 static Window *s_menu_window;
 static MenuLayer *s_menu_layer;
+static int s_boost;                 // the phone's volume boost in dB (0 = off)
+static Window *s_boost_window;
+static ActionBarLayer *s_boost_bar;
+static TextLayer *s_boost_value_layer;
+static TextLayer *s_boost_hint_layer;
+static char s_boost_text[16];
 static Window *s_speed_window;
 static ActionBarLayer *s_speed_bar;
 static TextLayer *s_speed_value_layer;
@@ -367,6 +378,7 @@ static void poll_rearm(void) {
 }
 
 static void speed_changed(void);
+static void boost_changed(void);
 static void menu_open(void);
 
 static void inbox_received(DictionaryIterator *iter, void *context) {
@@ -428,6 +440,11 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
   if (speed) {
     s_speed = speed->value->uint16;
     speed_changed();
+  }
+  Tuple *boost = dict_find(iter, MESSAGE_KEY_Boost);
+  if (boost) {
+    s_boost = boost->value->uint8;
+    boost_changed();
   }
   Tuple *volume = dict_find(iter, MESSAGE_KEY_Volume);
   if (volume) {
@@ -867,27 +884,166 @@ static void speed_changed(void) {
   }
 }
 
-// The menu: Books, Playback speed, then the version (last row, selecting it does nothing).
+// "Off", or "+15 dB"; the phone sends decibels
+static const char *boost_string(void) {
+  if (s_boost <= 0) {
+    return "Off";
+  }
+  snprintf(s_boost_text, sizeof(s_boost_text), "+%d dB", s_boost);
+  return s_boost_text;
+}
+
+// The volume boost screen (past the phone's maximum volume, for the book and read aloud alike): Up and Down change it by 5 dB
+static void boost_up_handler(ClickRecognizerRef recognizer, void *context) {
+  buzz_press();
+  send_command(CMD_BOOST_UP);
+}
+
+static void boost_down_handler(ClickRecognizerRef recognizer, void *context) {
+  buzz_press();
+  send_command(CMD_BOOST_DOWN);
+}
+
+static void boost_leave_handler(ClickRecognizerRef recognizer, void *context) {
+  window_stack_pop(true);
+}
+
+static void boost_click_config_provider(void *context) {
+  window_single_repeating_click_subscribe(BUTTON_ID_UP, SPEED_REPEAT_MS, boost_up_handler);
+  window_single_repeating_click_subscribe(BUTTON_ID_DOWN, SPEED_REPEAT_MS, boost_down_handler);
+  window_single_click_subscribe(BUTTON_ID_SELECT, boost_leave_handler);
+}
+
+static void boost_window_load(Window *window) {
+  Layer *root = window_get_root_layer(window);
+  GRect bounds = layer_get_bounds(root);
+  s_boost_bar = action_bar_layer_create();
+  action_bar_layer_add_to_window(s_boost_bar, window);
+  action_bar_layer_set_click_config_provider(s_boost_bar, boost_click_config_provider);
+  action_bar_layer_set_icon(s_boost_bar, BUTTON_ID_UP, s_icon_plus);
+  action_bar_layer_set_icon(s_boost_bar, BUTTON_ID_DOWN, s_icon_minus);
+  bounds.size.w -= ACTION_BAR_WIDTH;
+  s_boost_value_layer = text_layer_create(GRect(0, bounds.size.h / 2 - 34, bounds.size.w, 50));
+  text_layer_set_font(s_boost_value_layer, fonts_get_system_font(FONT_KEY_BITHAM_34_MEDIUM_NUMBERS));
+  text_layer_set_text_alignment(s_boost_value_layer, GTextAlignmentCenter);
+  text_layer_set_background_color(s_boost_value_layer, GColorClear);
+  layer_add_child(root, text_layer_get_layer(s_boost_value_layer));
+  s_boost_hint_layer = text_layer_create(GRect(0, 4, bounds.size.w, 22));
+  text_layer_set_font(s_boost_hint_layer, fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD));
+  text_layer_set_text_alignment(s_boost_hint_layer, GTextAlignmentCenter);
+  text_layer_set_text(s_boost_hint_layer, "Volume boost");
+  text_layer_set_background_color(s_boost_hint_layer, GColorClear);
+  layer_add_child(root, text_layer_get_layer(s_boost_hint_layer));
+  text_layer_set_text(s_boost_value_layer, boost_string());
+}
+
+static void boost_window_unload(Window *window) {
+  text_layer_destroy(s_boost_value_layer);
+  text_layer_destroy(s_boost_hint_layer);
+  action_bar_layer_destroy(s_boost_bar);
+  s_boost_bar = NULL;
+  s_boost_value_layer = NULL;
+  s_boost_hint_layer = NULL;
+  window_destroy(s_boost_window);
+  s_boost_window = NULL;
+}
+
+static void boost_open(void) {
+  s_boost_window = window_create();
+  window_set_background_color(s_boost_window, GColorWhite);
+  window_set_window_handlers(s_boost_window, (WindowHandlers){.load = boost_window_load, .unload = boost_window_unload});
+  window_stack_push(s_boost_window, true);
+}
+
+// A new boost from the phone: refresh whichever of the menu and the boost screen is open
+static void boost_changed(void) {
+  if (s_boost_value_layer) {
+    text_layer_set_text(s_boost_value_layer, boost_string());
+  }
+  if (s_menu_layer) {
+    menu_layer_reload_data(s_menu_layer);
+  }
+}
+
+// The chapter menu (opened from the main menu's Chapter row): Next chapter, Previous chapter. Select acts at once and the menu stays
+// open, so several chapters can be skipped; Back returns to the main menu.
+static Window *s_chapter_window;
+static MenuLayer *s_chapter_menu_layer;
+
+static uint16_t chapter_num_rows(MenuLayer *layer, uint16_t section, void *data) {
+  return 2;
+}
+
+static void chapter_draw_row(GContext *ctx, const Layer *cell, MenuIndex *index, void *data) {
+  menu_cell_basic_draw(ctx, cell, index->row == 0 ? "Next chapter" : "Previous chapter", NULL, NULL);
+}
+
+static void chapter_select(MenuLayer *layer, MenuIndex *index, void *data) {
+  // The phone answers with the new status (the chapter on the main screen follows); a short buzz says the press was sent
+  buzz_press();
+  send_command(index->row == 0 ? CMD_CHAPTER_NEXT : CMD_CHAPTER_PREV);
+}
+
+static void chapter_window_load(Window *window) {
+  Layer *root = window_get_root_layer(window);
+  s_chapter_menu_layer = menu_layer_create(layer_get_bounds(root));
+  menu_layer_set_callbacks(s_chapter_menu_layer, NULL, (MenuLayerCallbacks){
+    .get_num_rows = chapter_num_rows,
+    .draw_row = chapter_draw_row,
+    .select_click = chapter_select,
+  });
+  menu_layer_set_click_config_onto_window(s_chapter_menu_layer, window);
+  layer_add_child(root, menu_layer_get_layer(s_chapter_menu_layer));
+}
+
+static void chapter_window_unload(Window *window) {
+  menu_layer_destroy(s_chapter_menu_layer);
+  s_chapter_menu_layer = NULL;
+  window_destroy(s_chapter_window);
+  s_chapter_window = NULL;
+}
+
+static void chapter_open(void) {
+  s_chapter_window = window_create();
+  window_set_window_handlers(s_chapter_window, (WindowHandlers){.load = chapter_window_load, .unload = chapter_window_unload});
+  window_stack_push(s_chapter_window, true);
+}
+
+// The menu: Books, Playback speed, Volume boost, Chapter (opens the chapter menu), then the version (last row, selecting it does nothing).
 // Up and Down move, Select opens, Back leaves.
+#define MENU_ROW_BOOKS 0
+#define MENU_ROW_SPEED 1
+#define MENU_ROW_BOOST 2
+#define MENU_ROW_CHAPTER 3
+#define MENU_ROWS 5
+
 static uint16_t menu_num_rows(MenuLayer *layer, uint16_t section, void *data) {
-  return 3;
+  return MENU_ROWS;
 }
 
 static void menu_draw_row(GContext *ctx, const Layer *cell, MenuIndex *index, void *data) {
-  if (index->row == 0) {
+  if (index->row == MENU_ROW_BOOKS) {
     menu_cell_basic_draw(ctx, cell, "Books", NULL, NULL);
-  } else if (index->row == 1) {
+  } else if (index->row == MENU_ROW_SPEED) {
     menu_cell_basic_draw(ctx, cell, "Playback speed", speed_string(), NULL);
+  } else if (index->row == MENU_ROW_BOOST) {
+    menu_cell_basic_draw(ctx, cell, "Volume boost", boost_string(), NULL);
+  } else if (index->row == MENU_ROW_CHAPTER) {
+    menu_cell_basic_draw(ctx, cell, "Chapter", NULL, NULL);
   } else {
     menu_cell_basic_draw(ctx, cell, SELBERSHELF_VERSION_LABEL, NULL, NULL);
   }
 }
 
 static void menu_select(MenuLayer *layer, MenuIndex *index, void *data) {
-  if (index->row == 0) {
+  if (index->row == MENU_ROW_BOOKS) {
     list_open(LEVEL_SHELVES, 0);
-  } else if (index->row == 1) {
+  } else if (index->row == MENU_ROW_SPEED) {
     speed_open();
+  } else if (index->row == MENU_ROW_BOOST) {
+    boost_open();
+  } else if (index->row == MENU_ROW_CHAPTER) {
+    chapter_open();
   }
 }
 

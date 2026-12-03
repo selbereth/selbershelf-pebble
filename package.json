@@ -34,7 +34,8 @@
       "ListStart": 16,
       "ArgShelf": 17,
       "ArgItem": 18,
-      "ArgFormat": 19
+      "ArgFormat": 19,
+      "Boost": 20
     },
     "companionApp": {
       "android": {
