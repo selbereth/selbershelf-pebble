@@ -3,6 +3,8 @@
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(mktemp -d)
-cc -std=c99 -Wall -Wextra -Werror -o "$out/send_retry_test" "$here/send_retry_test.c"
-"$out/send_retry_test"
+for t in send_retry_test send_queue_test; do
+  cc -std=c99 -Wall -Wextra -Werror -o "$out/$t" "$here/$t.c"
+  "$out/$t"
+done
 rm -rf "$out"

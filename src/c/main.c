@@ -11,6 +11,7 @@
 //   The screen also shows the chapter and the place in the book, and updates when the phone's player changes by itself.
 
 #include <pebble.h>
+#include "send_queue.h"
 #include "send_retry.h"
 
 // Commands to the phone
@@ -288,23 +289,23 @@ static void show_no_answer(void *data) {
 }
 
 // --- Commands to the phone ---
-// A command waits in a pending slot until the phone takes it (the outbox reports it sent). A refusal (the phone app is not running
-// yet, the outbox is busy) is tried again every SEND_RETRY_MS until SEND_GRACE_MS after the press, and only then is "No answer"
-// shown; meanwhile the screen says "Connecting...". Every command carries a sequence id (Seq), so the phone does a command once
-// even when a retry arrives after the phone already took it (see utils/pebble/hub.js).
-#define PENDING_MAX 8
+static void queue_refused(int slot, AppMessageResult reason);
+static void poll_missed(void *data);
+// Every message to the phone goes through one queue (send_queue.h, the decisions are tested on the host). A message waits in the
+// queue until the phone takes it (the outbox reports it sent). A refusal (the phone app is not running yet, the outbox is busy) is
+// retried every SEND_RETRY_MS until SEND_GRACE_MS after the message was made; then "No answer" is shown and the skip presses that
+// the phone never took are dropped. Each message carries its sequence id (Seq): the phone does a message once even when a retry
+// arrives after it was already taken. Skip presses are counted (key Count) in the newest message of the queue.
+static SendQueue s_queue;
 typedef struct {
-  bool used;
-  uint16_t seq;
-  uint32_t pressed_ms;             // when the button was pressed (the grace period counts from here)
-  uint32_t answer_ms;              // how long the answer is waited for once the phone has taken the command
-  uint8_t command;
-  bool has_args;                   // a command with numbers (a list page, a book to start)
+  uint8_t command;                // a command (a skip message takes its command from its count)
+  bool has_args;                  // a command with numbers (a list page, a book to start)
   uint8_t level, shelf, item, format;
+  uint32_t answer_ms;             // how long the answer is waited for once the phone has taken the message
+  AppTimerCallback on_no_answer;  // what runs when that answer does not come
   AppTimer *retry_timer;
-} PendingCmd;
-static PendingCmd s_pending[PENDING_MAX];
-static uint16_t s_last_seq;
+} QueuedCmd;
+static QueuedCmd s_cmd[SEND_QUEUE_MAX];
 
 static uint32_t now_ms(void) {
   uint16_t ms = 0;
@@ -312,53 +313,13 @@ static uint32_t now_ms(void) {
   return (uint32_t)s * 1000u + ms;
 }
 
-static int pending_find_seq(DictionaryIterator *iter) {
-  Tuple *seq = dict_find(iter, MESSAGE_KEY_Seq);
-  if (!seq) {
-    return -1;
-  }
-  for (int i = 0; i < PENDING_MAX; i++) {
-    if (s_pending[i].used && s_pending[i].seq == seq->value->uint16) {
-      return i;
-    }
-  }
-  return -1;
-}
+static void queue_pump(void);
 
-static void pending_release(int slot) {
-  PendingCmd *p = &s_pending[slot];
-  if (p->retry_timer) {
-    app_timer_cancel(p->retry_timer);
-    p->retry_timer = NULL;
-  }
-  p->used = false;
-}
-
-// Writes the command into the outbox and sends it
-static AppMessageResult pending_send_now(const PendingCmd *p) {
-  DictionaryIterator *iter;
-  AppMessageResult result = app_message_outbox_begin(&iter);
-  if (result != APP_MSG_OK) {
-    return result;
-  }
-  dict_write_uint8(iter, MESSAGE_KEY_Command, p->command);
-  dict_write_uint16(iter, MESSAGE_KEY_Seq, p->seq);
-  if (p->has_args) {
-    dict_write_uint8(iter, MESSAGE_KEY_ListLevel, p->level);
-    dict_write_uint8(iter, MESSAGE_KEY_ArgShelf, p->shelf);
-    dict_write_uint8(iter, MESSAGE_KEY_ArgItem, p->item);
-    dict_write_uint8(iter, MESSAGE_KEY_ArgFormat, p->format);
-  }
-  dict_write_end(iter);
-  return app_message_outbox_send();
-}
-
-static void pending_try(int slot);
-
-static void pending_retry(void *data) {
+static void queue_retry(void *data) {
   int slot = (int)(intptr_t)data;
-  s_pending[slot].retry_timer = NULL;
-  pending_try(slot);
+  s_cmd[slot].retry_timer = NULL;
+  sq_retry_due(&s_queue, slot);
+  queue_pump();
 }
 
 static void show_connecting(void) {
@@ -366,67 +327,115 @@ static void show_connecting(void) {
   show_status();
 }
 
-// The phone did not take the command: try again quietly, or show the error once the grace period is over
-static void pending_refused(int slot, AppMessageResult reason) {
-  PendingCmd *p = &s_pending[slot];
-  APP_LOG(APP_LOG_LEVEL_INFO, "Command %d (seq %d) refused: %d", (int)p->command, (int)p->seq, (int)reason);
+// Writes the message of a queue slot into the outbox and sends it
+static AppMessageResult queue_send_now(int slot) {
+  const SendEntry *e = &s_queue.e[slot];
+  DictionaryIterator *iter;
+  AppMessageResult result = app_message_outbox_begin(&iter);
+  if (result != APP_MSG_OK) {
+    return result;
+  }
+  if (e->is_skip) {
+    dict_write_uint8(iter, MESSAGE_KEY_Command, sq_is_back(e) ? CMD_SKIP_BACK : CMD_SKIP_FORWARD);
+    dict_write_uint8(iter, MESSAGE_KEY_Count, (uint8_t)sq_presses(e));
+  } else {
+    const QueuedCmd *c = &s_cmd[slot];
+    dict_write_uint8(iter, MESSAGE_KEY_Command, c->command);
+    if (c->has_args) {
+      dict_write_uint8(iter, MESSAGE_KEY_ListLevel, c->level);
+      dict_write_uint8(iter, MESSAGE_KEY_ArgShelf, c->shelf);
+      dict_write_uint8(iter, MESSAGE_KEY_ArgItem, c->item);
+      dict_write_uint8(iter, MESSAGE_KEY_ArgFormat, c->format);
+    }
+  }
+  dict_write_uint16(iter, MESSAGE_KEY_Seq, e->seq);
+  dict_write_end(iter);
+  return app_message_outbox_send();
+}
+
+// The message is handed to the outbox (from now on it is frozen). Sent: its answer timer runs.
+static void queue_try(int slot) {
+  sq_attempt(&s_queue, slot);
+  AppMessageResult result = queue_send_now(slot);
+  if (result != APP_MSG_OK) {
+    queue_refused(slot, result);
+    return;
+  }
+  sq_sent(&s_queue, slot);
+  if (s_answer_timer) {
+    app_timer_cancel(s_answer_timer);
+  }
+  s_answer_timer = app_timer_register(s_cmd[slot].answer_ms, s_cmd[slot].on_no_answer, NULL);
+}
+
+// The oldest message goes out when nothing is in flight and it is not waiting for its retry (see sq_next)
+static void queue_pump(void) {
+  int slot = sq_next(&s_queue);
+  if (slot >= 0) {
+    queue_try(slot);
+  }
+}
+
+// The outbox refused the message, or failed it in flight: it is retried within the grace period, else the error is shown
+static void queue_refused(int slot, AppMessageResult reason) {
+  QueuedCmd *c = &s_cmd[slot];
+  APP_LOG(APP_LOG_LEVEL_INFO, "Message seq %d refused: %d", (int)s_queue.e[slot].seq, (int)reason);
   if (s_answer_timer) {
     app_timer_cancel(s_answer_timer);
     s_answer_timer = NULL;
   }
-  int32_t wait = send_retry_wait(send_elapsed_ms(now_ms(), p->pressed_ms), SEND_GRACE_MS, SEND_RETRY_MS);
+  int32_t wait = sq_refused(&s_queue, slot, now_ms(), SEND_GRACE_MS, SEND_RETRY_MS);
   if (wait < 0) {
-    pending_release(slot);
+    APP_LOG(APP_LOG_LEVEL_WARNING, "Message %d given up: the phone did not take it; pending presses dropped", (int)s_queue.e[slot].seq);
     show_no_answer(NULL);
+    queue_pump();
     return;
   }
   show_connecting();
-  p->retry_timer = app_timer_register((uint32_t)wait, pending_retry, (void *)(intptr_t)slot);
+  c->retry_timer = app_timer_register((uint32_t)wait, queue_retry, (void *)(intptr_t)slot);
 }
 
-static void pending_try(int slot) {
-  PendingCmd *p = &s_pending[slot];
-  AppMessageResult result = pending_send_now(p);
-  if (result != APP_MSG_OK) {
-    pending_refused(slot, result);
+// Queues a command with its numbers (or none) and sends it when it is its turn. False only when every queue slot is in use.
+static bool queue_command(uint8_t command, bool has_args, int level, int shelf, int item, int format, uint32_t answer_ms,
+                          AppTimerCallback on_no_answer) {
+  int slot = sq_push(&s_queue, now_ms());
+  if (slot < 0) {
+    return false;
+  }
+  QueuedCmd *c = &s_cmd[slot];
+  c->command = command;
+  c->has_args = has_args;
+  c->level = (uint8_t)level;
+  c->shelf = (uint8_t)shelf;
+  c->item = (uint8_t)item;
+  c->format = (uint8_t)format;
+  c->answer_ms = answer_ms;
+  c->on_no_answer = on_no_answer;
+  c->retry_timer = NULL;
+  queue_pump();
+  return true;
+}
+
+// One skip press (step -1 is back, Up; +1 is forward, Down). It joins the newest message when that is a skip not yet handed to the
+// outbox (see send_queue.h), so the presses made while the phone is busy go out as one message with a count.
+static void skip_press(int step) {
+  int slot = sq_press_skip(&s_queue, step, now_ms());
+  if (slot == -1) {
+    APP_LOG(APP_LOG_LEVEL_WARNING, "No free slot for a skip press");
+    show_no_answer(NULL);
     return;
   }
-  // The outbox has it: the answer timer runs. An outbox failure later cancels it (pending_refused).
-  if (s_answer_timer) {
-    app_timer_cancel(s_answer_timer);
+  if (slot >= 0) {
+    s_cmd[slot].answer_ms = ANSWER_TIMEOUT_MS;
+    s_cmd[slot].on_no_answer = show_no_answer;
   }
-  s_answer_timer = app_timer_register(p->answer_ms, show_no_answer, NULL);
-}
-
-// Queues a command with its numbers (or none) and sends it now. False only when every pending slot is in use.
-static bool queue_command(uint8_t command, bool has_args, int level, int shelf, int item, int format, uint32_t answer_ms) {
-  for (int slot = 0; slot < PENDING_MAX; slot++) {
-    PendingCmd *p = &s_pending[slot];
-    if (p->used) {
-      continue;
-    }
-    p->used = true;
-    p->seq = send_next_seq(s_last_seq);
-    s_last_seq = p->seq;
-    p->pressed_ms = now_ms();
-    p->answer_ms = answer_ms;
-    p->command = command;
-    p->has_args = has_args;
-    p->level = (uint8_t)level;
-    p->shelf = (uint8_t)shelf;
-    p->item = (uint8_t)item;
-    p->format = (uint8_t)format;
-    p->retry_timer = NULL;
-    pending_try(slot);
-    return true;
-  }
-  return false;
+  queue_pump();
 }
 
 // Sends a command and waits for the phone to answer with what is playing (a few seconds, after the grace period of a refusal)
 static void send_command_with_timeout(uint8_t command, uint32_t timeout_ms) {
   APP_LOG(APP_LOG_LEVEL_INFO, "Sending command %d", (int)command);
-  if (!queue_command(command, false, 0, 0, 0, 0, timeout_ms)) {
+  if (!queue_command(command, false, 0, 0, 0, 0, timeout_ms, show_no_answer)) {
     show_no_answer(NULL);
   }
 }
@@ -455,17 +464,12 @@ static void poll_missed(void *data) {
 static void playing_poll(void *data) {
   s_poll_timer = NULL;
   if (s_state != STATE_PLAYING) return;
-  if (s_answer_timer) {
-    // A command is waiting for its answer: that answer counts as the status too
+  if (s_answer_timer || sq_head(&s_queue) >= 0) {
+    // A command is waiting for its answer or is queued: that answer counts as the status too
     s_poll_timer = app_timer_register(PLAYING_POLL_MS, playing_poll, NULL);
     return;
   }
-  DictionaryIterator *iter;
-  if (app_message_outbox_begin(&iter) != APP_MSG_OK) return;
-  dict_write_uint8(iter, MESSAGE_KEY_Command, CMD_HELLO);
-  dict_write_end(iter);
-  if (app_message_outbox_send() != APP_MSG_OK) return;
-  s_answer_timer = app_timer_register(ANSWER_TIMEOUT_MS, poll_missed, NULL);
+  queue_command(CMD_HELLO, false, 0, 0, 0, 0, ANSWER_TIMEOUT_MS, poll_missed);
 }
 
 static void poll_rearm(void) {
@@ -565,19 +569,20 @@ static void inbox_dropped(AppMessageResult reason, void *context) {
   APP_LOG(APP_LOG_LEVEL_WARNING, "Message dropped: %d", (int)reason);
 }
 
-// The phone took a command: it no longer needs a retry (the answer timer goes on until its answer)
+// The phone took a message: it is done (the answer timer goes on until its answer)
 static void outbox_sent(DictionaryIterator *iter, void *context) {
-  int slot = pending_find_seq(iter);
-  if (slot >= 0) {
-    pending_release(slot);
-  }
+  Tuple *seq = dict_find(iter, MESSAGE_KEY_Seq);
+  if (!seq) return;
+  sq_taken(&s_queue, seq->value->uint16);
+  queue_pump();
 }
 
-// The phone refused a command (app not running, link lost): it is retried within the grace period
+// The phone refused a message in flight (the app is not running, the link dropped): it is retried within the grace period
 static void outbox_failed(DictionaryIterator *iter, AppMessageResult reason, void *context) {
-  int slot = pending_find_seq(iter);
-  if (slot >= 0) {
-    pending_refused(slot, reason);
+  Tuple *seq = dict_find(iter, MESSAGE_KEY_Seq);
+  int slot = seq ? sq_find_seq(&s_queue, seq->value->uint16) : -1;
+  if (slot >= 0 && s_queue.e[slot].in_flight) {
+    queue_refused(slot, reason);
   } else {
     APP_LOG(APP_LOG_LEVEL_WARNING, "Message failed to send: %d", (int)reason);
   }
@@ -585,7 +590,7 @@ static void outbox_failed(DictionaryIterator *iter, AppMessageResult reason, voi
 
 static void up_click_handler(ClickRecognizerRef recognizer, void *context) {
   buzz_press();
-  send_command(CMD_SKIP_BACK);
+  skip_press(-1);
 }
 
 static void select_click_handler(ClickRecognizerRef recognizer, void *context) {
@@ -606,7 +611,7 @@ static void select_click_handler(ClickRecognizerRef recognizer, void *context) {
 
 static void down_click_handler(ClickRecognizerRef recognizer, void *context) {
   buzz_press();
-  send_command(CMD_SKIP_FORWARD);
+  skip_press(1);
 }
 
 // Long press: Up is volume up, Down is volume down, repeating while held
@@ -663,14 +668,14 @@ static void click_config_provider(void *context) {
 }
 
 // Sends a command with numbers (the list to show, the book to start) and waits for the phone's answer. False only when no
-// pending slot is free (see queue_command).
+// queue slot is free (see queue_command).
 static bool send_with_args(uint8_t command, int level, int shelf, int item, int format, uint32_t timeout_ms) {
-  return queue_command(command, true, level, shelf, item, format, timeout_ms);
+  return queue_command(command, true, level, shelf, item, format, timeout_ms, show_no_answer);
 }
 
 // --- Choosing a book: the shelves, then the books of a shelf, then (if there are two) audio or EPUB ---
 
-// A list request. A refusal is retried within the grace period like any command (see pending_refused)
+// A list request. A refusal is retried within the grace period like any command (see queue_refused)
 static void browse_send(int level, int shelf, int first_row) {
   if (!send_with_args(CMD_BROWSE, level, shelf, first_row, FORMAT_ASK, LIST_ANSWER_MS) && !s_answer_timer) {
     s_answer_timer = app_timer_register(LIST_ANSWER_MS, show_no_answer, NULL);
@@ -1280,9 +1285,10 @@ static void deinit(void) {
   if (s_answer_timer) {
     app_timer_cancel(s_answer_timer);
   }
-  for (int slot = 0; slot < PENDING_MAX; slot++) {
-    if (s_pending[slot].used) {
-      pending_release(slot);
+  for (int slot = 0; slot < SEND_QUEUE_MAX; slot++) {
+    if (s_cmd[slot].retry_timer) {
+      app_timer_cancel(s_cmd[slot].retry_timer);
+      s_cmd[slot].retry_timer = NULL;
     }
   }
   window_destroy(s_window);

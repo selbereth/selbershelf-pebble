@@ -36,7 +36,8 @@
       "ArgItem": 18,
       "ArgFormat": 19,
       "Boost": 20,
-      "Seq": 21
+      "Seq": 21,
+      "Count": 22
     },
     "companionApp": {
       "android": {
