@@ -337,6 +337,69 @@ static void send_command(uint8_t command) {
   send_command_with_timeout(command, ANSWER_TIMEOUT_MS);
 }
 
+// Skip presses (Up is back, Down is forward) are never dropped. The outbox takes one message at a time: a press that finds it
+// busy waits, and the waiting presses go out together as ONE skip message with a count (key Count), once the phone has taken
+// the one before. The count is signed by the waiting presses: back is negative, forward positive, so presses of both ways net out.
+// `s_skip_waiting` is every press not yet taken by the phone; `s_skip_sending` is what the message in flight carries (0 = none).
+#define SKIP_RETRY_MS 50
+#define MAX_SKIP_COUNT 255
+static int s_skip_waiting;
+static int s_skip_sending;
+static AppTimer *s_skip_retry_timer;
+
+static void skip_flush(void);
+
+static void skip_retry(void *data) {
+  s_skip_retry_timer = NULL;
+  skip_flush();
+}
+
+static void skip_flush(void) {
+  int unsent = s_skip_waiting - s_skip_sending;
+  if (unsent == 0 || s_skip_sending != 0) return;  // nothing to send, or the message in flight is not taken yet
+  int count = unsent < 0 ? -unsent : unsent;
+  if (count > MAX_SKIP_COUNT) count = MAX_SKIP_COUNT;
+  DictionaryIterator *iter;
+  AppMessageResult result = app_message_outbox_begin(&iter);
+  if (result == APP_MSG_OK) {
+    dict_write_uint8(iter, MESSAGE_KEY_Command, unsent < 0 ? CMD_SKIP_BACK : CMD_SKIP_FORWARD);
+    dict_write_uint8(iter, MESSAGE_KEY_Count, (uint8_t)count);
+    dict_write_end(iter);
+    result = app_message_outbox_send();
+  }
+  if (result != APP_MSG_OK) {
+    // The outbox is busy (or the send failed): the presses stay waiting and go out shortly
+    APP_LOG(APP_LOG_LEVEL_INFO, "Skip not sent yet (%d): trying again", (int)result);
+    if (!s_skip_retry_timer) s_skip_retry_timer = app_timer_register(SKIP_RETRY_MS, skip_retry, NULL);
+    return;
+  }
+  s_skip_sending = unsent < 0 ? -count : count;
+  APP_LOG(APP_LOG_LEVEL_INFO, "Sending skip x%d", (int)s_skip_sending);
+  if (s_answer_timer) {
+    app_timer_cancel(s_answer_timer);
+  }
+  s_answer_timer = app_timer_register(ANSWER_TIMEOUT_MS, show_no_answer, NULL);
+}
+
+// One press: step is -1 for back (Up) and +1 for forward (Down)
+static void skip_press(int step) {
+  s_skip_waiting += step;
+  skip_flush();
+}
+
+// The phone took the skip message in flight: its presses are done, and the ones waiting go out next
+static void skip_sent(void) {
+  s_skip_waiting -= s_skip_sending;
+  s_skip_sending = 0;
+  skip_flush();
+}
+
+// The skip message failed: its presses stay waiting and are sent again shortly
+static void skip_failed(void) {
+  s_skip_sending = 0;
+  if (!s_skip_retry_timer) s_skip_retry_timer = app_timer_register(SKIP_RETRY_MS, skip_retry, NULL);
+}
+
 // Liveness while Playing: the phone only sends a status when something changes (a 20 s progress step, a new chapter), so a
 // silent phone and a steady book look the same. While Playing the watch therefore asks for the status (CMD_HELLO) every
 // PLAYING_POLL_MS and expects the answer. Two misses in a row show "No answer" (the phone drops a HELLO that comes within
@@ -467,13 +530,18 @@ static void inbox_dropped(AppMessageResult reason, void *context) {
   APP_LOG(APP_LOG_LEVEL_WARNING, "Message dropped: %d", (int)reason);
 }
 
+static void outbox_sent(DictionaryIterator *iter, void *context) {
+  if (dict_find(iter, MESSAGE_KEY_Count)) skip_sent();  // a skip message: the phone has taken it
+}
+
 static void outbox_failed(DictionaryIterator *iter, AppMessageResult reason, void *context) {
   APP_LOG(APP_LOG_LEVEL_WARNING, "Message failed to send: %d", (int)reason);
+  if (dict_find(iter, MESSAGE_KEY_Count)) skip_failed();
 }
 
 static void up_click_handler(ClickRecognizerRef recognizer, void *context) {
   buzz_press();
-  send_command(CMD_SKIP_BACK);
+  skip_press(-1);
 }
 
 static void select_click_handler(ClickRecognizerRef recognizer, void *context) {
@@ -494,7 +562,7 @@ static void select_click_handler(ClickRecognizerRef recognizer, void *context) {
 
 static void down_click_handler(ClickRecognizerRef recognizer, void *context) {
   buzz_press();
-  send_command(CMD_SKIP_FORWARD);
+  skip_press(1);
 }
 
 // Long press: Up is volume up, Down is volume down, repeating while held
@@ -1195,6 +1263,7 @@ static void init(void) {
 
   app_message_register_inbox_received(inbox_received);
   app_message_register_inbox_dropped(inbox_dropped);
+  app_message_register_outbox_sent(outbox_sent);
   app_message_register_outbox_failed(outbox_failed);
   app_message_open(512, 64);   // the outbox must hold a command with its numbers (a start has five: 40 bytes)
 

@@ -26,7 +26,7 @@ together. Do not push or merge unless the user has asked in this session.
 Change both repos together for each of these:
 
 - **UUID**: `package.json` `uuid` = `WATCHAPP_UUID` in `utils/pebble/protocol.js` and `PebbleProtocol.kt`.
-- **Message keys**: `package.json` `pebble.messageKeys` = `KEY` in `protocol.js` (the ids 0 to 19). `main.c` reads them as
+- **Message keys**: `package.json` `pebble.messageKeys` = `KEY` in `protocol.js` (the ids 0 to 21). `main.c` reads them as
   `MESSAGE_KEY_<name>`, generated at build time. After changing `messageKeys`, run `pebble clean` before `pebble build`.
 - **Command and state numbers**: the `#define CMD_*` and `STATE_*` in `src/c/main.c` = `CMD` and `STATE` in `protocol.js`.
 - **Android app ids**: `pebble.companionApp.android.apps`. The Pebble app uses the **first installed** one, so the debug id is listed first.
