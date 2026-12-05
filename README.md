@@ -59,3 +59,7 @@ These must match between the watch and the phone:
 - the Android app ids: `pebble.companionApp.android.apps` in `package.json` (release and debug builds). The Pebble app uses the **first**
   listed app that is installed, so with both on one phone the debug build must come first, or the store build (which has no
   receiver yet) gets the messages.
+
+## License
+
+GPL-3.0, the same as Audiobookshelf. See [LICENSE](LICENSE).
